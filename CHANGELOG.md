@@ -7,6 +7,9 @@
 - Support for compound CRS (horizontal + vertical) when writing GeoTIFF VLRs
   with `LasHeader.add_crs`. The vertical component is stored as a
   `VerticalCSTypeGeoKey` and read back by `parse_crs` as a compound CRS.
+- Support for compound CRS whose vertical component has no EPSG code: its units
+  are stored as a `VerticalUnitsGeoKey` on write, and `parse_crs` rebuilds a
+  compound CRS with an "unknown" vertical datum on read.
 
 ## Version 2.7.0 (14/01/2026)
 

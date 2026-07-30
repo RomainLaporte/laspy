@@ -702,11 +702,13 @@ class GeoKeyDirectoryVlr(BaseKnownVLR):
             GeographicTypeGeoKey,
             ProjectedCSTypeGeoKey,
             VerticalCSTypeGeoKey,
+            VerticalUnitsGeoKey,
         )
 
         geographic_cs = None
         projected_cs = None
         vertical_cs = None
+        vertical_units_code = None
         for key in self.geo_keys:
             if key.id == ProjectedCSTypeGeoKey.id:
                 if 1024 <= key.value_offset <= 32766:
@@ -723,12 +725,20 @@ class GeoKeyDirectoryVlr(BaseKnownVLR):
                 # "VerticalGeoKey values in the range 1024-32766 SHALL be EPSG Vertical CRS Codes"
                 if 1024 <= key.value_offset <= 32766:
                     vertical_cs = pyproj.CRS.from_epsg(key.value_offset)
+            elif key.id == VerticalUnitsGeoKey.id:
+                vertical_units_code = key.value_offset
 
         # Projected Coordinate Systems take precedence since,
         # if they are present, the Geographic CS is probably
         # redundant and the positioning information in the LAS
         # file is projected.
         horizontal_cs = projected_cs or geographic_cs
+
+        # A vertical CRS may be described only by its units (VerticalUnitsGeoKey)
+        # when it has no EPSG code. In that case, rebuild a vertical CRS with an
+        # unknown datum so the compound CRS is not lost.
+        if vertical_cs is None and vertical_units_code is not None:
+            vertical_cs = self._vertical_crs_from_units(vertical_units_code)
 
         # When a vertical CRS is also present, combine both components into a
         # compound CRS to reflect the full georeferencing information.
@@ -741,6 +751,52 @@ class GeoKeyDirectoryVlr(BaseKnownVLR):
             )
 
         return horizontal_cs
+
+    @staticmethod
+    def _vertical_crs_from_units(unit_code):
+        """Build a vertical CRS with an unknown datum from an EPSG linear unit
+        code (as stored in a ``VerticalUnitsGeoKey``).
+
+        This lets us rebuild the vertical component of a compound CRS that was
+        stored in GeoTIFF keys without an EPSG vertical CRS code (only its
+        units). Returns ``None`` if the unit code cannot be resolved.
+        """
+        import pyproj
+        from pyproj.database import get_units_map
+
+        unit = next(
+            (
+                u
+                for u in get_units_map(auth_name="EPSG", category="linear").values()
+                if u.code == str(unit_code)
+            ),
+            None,
+        )
+        if unit is None:
+            return None
+
+        return pyproj.CRS.from_json_dict(
+            {
+                "type": "VerticalCRS",
+                "name": "unknown",
+                "datum": {"type": "VerticalReferenceFrame", "name": "unknown"},
+                "coordinate_system": {
+                    "subtype": "vertical",
+                    "axis": [
+                        {
+                            "name": "Up",
+                            "abbreviation": "H",
+                            "direction": "up",
+                            "unit": {
+                                "type": "LinearUnit",
+                                "name": unit.name,
+                                "conversion_factor": unit.conv_factor,
+                            },
+                        }
+                    ],
+                },
+            }
+        )
 
     def __repr__(self):
         return "<{}({} geo_keys)>".format(self.__class__.__name__, len(self.geo_keys))

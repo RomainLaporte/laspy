@@ -11,6 +11,7 @@ from laspy.vlrs.geotiff import (
     GeographicTypeGeoKey,
     ProjectedCSTypeGeoKey,
     VerticalCSTypeGeoKey,
+    VerticalUnitsGeoKey,
 )
 from laspy.vlrs.known import GeoKeyDirectoryVlr
 from tests.test_common import autzen_geo_proj_las, autzen_las, test1_4_las
@@ -261,11 +262,98 @@ def test_add_crs_geotiff_compound_roundtrip():
 
 
 @pytest.mark.skipif(not has_pyproj(), reason="pyproj not installed")
+def test_add_crs_geotiff_compound_vertical_without_epsg():
+    """
+    Test that a compound CRS whose vertical component has no EPSG code still
+    stores the vertical units as a VerticalUnitsGeoKey, so that readers can
+    rebuild the vertical component (e.g. an "unknown" vertical datum in metre).
+    """
+    vertical_crs = pyproj.CRS.from_wkt(
+        'VERT_CS["unknown",VERT_DATUM["unknown",2005],'
+        'UNIT["metre",1,AUTHORITY["EPSG","9001"]],AXIS["Up",UP]]'
+    )
+    crs = pyproj.CRS(
+        pyproj.crs.CompoundCRS(
+            name="WGS 84 / UTM zone 30N + unknown",
+            components=[pyproj.CRS.from_epsg(32630), vertical_crs],
+        )
+    )
+    # The vertical component cannot be resolved to an EPSG code
+    assert vertical_crs.to_epsg() is None
+
+    header = laspy.LasHeader(point_format=3, version="1.2")
+    header.add_crs(crs)
+
+    las = laspy.LasData(header=header)
+    las = laspy.lib.write_then_read_again(las)
+
+    geokeys = get_geokeys(las.header)
+    # Horizontal component: WGS 84 / UTM zone 30N = EPSG:32630
+    assert geokeys[ProjectedCSTypeGeoKey.id] == 32630
+    # No EPSG vertical CRS code, so VerticalCSTypeGeoKey must be absent
+    assert VerticalCSTypeGeoKey.id not in geokeys
+    # The vertical units are stored: metre = EPSG:9001
+    assert geokeys[VerticalUnitsGeoKey.id] == 9001
+
+    # parse_crs rebuilds a compound CRS with an unknown vertical datum,
+    # keeping the vertical units.
+    parsed = las.header.parse_crs()
+    assert parsed.is_compound
+    assert parsed.sub_crs_list[0].to_epsg() == 32630
+    vertical = next(s for s in parsed.sub_crs_list if s.is_vertical)
+    assert vertical.axis_info[0].unit_name == "metre"
+
+
+@pytest.mark.skipif(not has_pyproj(), reason="pyproj not installed")
+def test_add_crs_geotiff_compound_vertical_custom_unit():
+    """
+    Test that a compound CRS whose vertical component has neither an EPSG code
+    nor an EPSG authority on its unit still stores the vertical units. The unit
+    EPSG code is resolved by name/conversion factor (US survey foot = EPSG:9003).
+    """
+    vertical_crs = pyproj.CRS.from_wkt(
+        'VERTCRS["Local Custom Elevation (ftUS)",'
+        'VDATUM["My Custom Local Datum"],'
+        'CS[vertical,1],'
+        'AXIS["gravity-related height (H)",up,'
+        'LENGTHUNIT["US survey foot",0.304800609601219]]]'
+    )
+    crs = pyproj.CRS(
+        pyproj.crs.CompoundCRS(
+            name="NAD83 / Florida East (ftUS) + Local Custom Elevation",
+            components=[pyproj.CRS.from_epsg(2236), vertical_crs],
+        )
+    )
+    # Neither the vertical CRS nor its unit expose an EPSG code
+    assert vertical_crs.to_epsg() is None
+    assert vertical_crs.axis_info[0].unit_auth_code != "EPSG"
+
+    header = laspy.LasHeader(point_format=3, version="1.2")
+    header.add_crs(crs)
+
+    las = laspy.LasData(header=header)
+    las = laspy.lib.write_then_read_again(las)
+
+    geokeys = get_geokeys(las.header)
+    # Horizontal component: NAD83 / Florida East (ftUS) = EPSG:2236
+    assert geokeys[ProjectedCSTypeGeoKey.id] == 2236
+    # No EPSG vertical CRS code, so VerticalCSTypeGeoKey must be absent
+    assert VerticalCSTypeGeoKey.id not in geokeys
+    # The vertical units are resolved and stored: US survey foot = EPSG:9003
+    assert geokeys[VerticalUnitsGeoKey.id] == 9003
+
+    parsed = las.header.parse_crs()
+    assert parsed.is_compound
+    assert parsed.sub_crs_list[0].to_epsg() == 2236
+    vertical = next(s for s in parsed.sub_crs_list if s.is_vertical)
+    assert vertical.axis_info[0].unit_name == "US survey foot"
+
+
+@pytest.mark.skipif(not has_pyproj(), reason="pyproj not installed")
 def test_preference_option(file_with_both_wkt_and_geotiff_vlrs):
     header = file_with_both_wkt_and_geotiff_vlrs.header
 
     expected_wkt_crs = """PROJCS["NAD83_2011_Nebraska_ft",GEOGCS["GCS_NAD_1983_2011",DATUM["D_NAD83_NATIONAL_SPATIAL_REFERENCE_SYSTEM_2011",SPHEROID["GRS_1980",6378137,298.257222101]],PRIMEM["Greenwich",0],UNIT["Degree",0.017453292519943295]],PROJECTION["Lambert_Conformal_Conic"],PARAMETER["scale_factor",1],PARAMETER["standard_parallel_1",40],PARAMETER["standard_parallel_2",43],PARAMETER["central_meridian",-100],PARAMETER["latitude_of_origin",39.83333333333334],PARAMETER["false_easting",1640416.666666667],PARAMETER["false_northing",0],UNIT["Foot_US",0.30480060960121924]]"""
-    expected_geotiff_crs = "epsg:32104"
 
     crs = header.parse_crs()
     assert str(crs) == expected_wkt_crs
@@ -273,5 +361,11 @@ def test_preference_option(file_with_both_wkt_and_geotiff_vlrs):
     crs = header.parse_crs(prefer_wkt=True)
     assert str(crs) == expected_wkt_crs
 
+    # The GeoTIFF keys describe a projected CRS (EPSG:32104) plus a vertical
+    # component known only by its units (VerticalUnitsGeoKey), so parse_crs
+    # rebuilds a compound CRS with an unknown vertical datum.
     crs = header.parse_crs(prefer_wkt=False)
-    assert str(crs).lower() == expected_geotiff_crs
+    assert crs.is_compound
+    assert crs.sub_crs_list[0].to_epsg() == 32104
+    vertical = next(s for s in crs.sub_crs_list if s.is_vertical)
+    assert vertical.axis_info[0].unit_name == "US survey foot"

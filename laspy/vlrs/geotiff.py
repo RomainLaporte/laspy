@@ -118,6 +118,27 @@ VerticalUnitsGeoKey = GeoKeyEntryStruct(
 # Geographic CS Parameter GeoKeys
 
 
+def _epsg_linear_unit_code(axis) -> int | None:
+    """Resolve the EPSG linear-unit code for a CRS axis.
+
+    pyproj exposes the EPSG unit code directly when the axis unit references an
+    EPSG authority. When it does not (e.g. a unit defined in WKT without an
+    authority), fall back to matching the EPSG linear-unit database by name.
+    Returns ``None`` if no match is found.
+    """
+    if axis.unit_auth_code == "EPSG" and axis.unit_code:
+        return int(axis.unit_code)
+
+    from pyproj.database import get_units_map
+
+    units = get_units_map(auth_name="EPSG", category="linear").values()
+    by_name = next((u for u in units if u.name == axis.unit_name), None)
+    if by_name is not None:
+        return int(by_name.code)
+
+    return None
+
+
 def create_geotiff_projection_vlrs(
     crs: "pyproj.CRS",
 ) -> Tuple[GeoKeyDirectoryVlr, GeoAsciiParamsVlr]:
@@ -143,11 +164,26 @@ def create_geotiff_projection_vlrs(
         geo_key_vlr, ascii_vlr = create_geotiff_projection_vlrs(horizontal_crs)
 
         if vertical_crs is not None:
+            extra_keys = []
+
             vert_epsg = vertical_crs.to_epsg()
             if vert_epsg is not None:
                 vert_cs_key = copy(VerticalCSTypeGeoKey)
                 vert_cs_key.value_offset = vert_epsg
-                geo_key_vlr.geo_keys = list(geo_key_vlr.geo_keys) + [vert_cs_key]
+                extra_keys.append(vert_cs_key)
+            else:
+                # No EPSG vertical CRS code: store at least the vertical units
+                # so that readers can rebuild the vertical component (e.g. a
+                # custom vertical datum with US survey foot units).
+                axis = vertical_crs.axis_info[0] if vertical_crs.axis_info else None
+                unit_code = _epsg_linear_unit_code(axis) if axis is not None else None
+                if unit_code is not None:
+                    vert_units_key = copy(VerticalUnitsGeoKey)
+                    vert_units_key.value_offset = unit_code
+                    extra_keys.append(vert_units_key)
+
+            if extra_keys:
+                geo_key_vlr.geo_keys = list(geo_key_vlr.geo_keys) + extra_keys
                 geo_key_vlr.geo_keys_header.number_of_keys = len(geo_key_vlr.geo_keys)
 
         return geo_key_vlr, ascii_vlr
